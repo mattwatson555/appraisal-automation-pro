@@ -28,6 +28,7 @@ from xml.dom.minidom import parseString
 from datetime import datetime
 
 from .models.property import PropertyRecord
+from . import uad_mapping as uad
 
 
 def _clean_dollar(value: str) -> str:
@@ -46,7 +47,7 @@ def _parse_address(full_address: str) -> tuple[str, str, str, str]:
     return full_address, "", "", ""
 
 
-def generate_mismo_xml(rec: PropertyRecord) -> str:
+def generate_mismo_xml(rec: PropertyRecord, county=None) -> str:
     """
     Returns a MISMO 2.6 XML string pre-filled with property data from PAO.
     """
@@ -62,14 +63,18 @@ def generate_mismo_xml(rec: PropertyRecord) -> str:
     # Building info
     b = rec.buildings[0] if rec.buildings else None
     year_built   = b.year_built if b else ""
-    bedrooms     = str(int(float(b.bedrooms))) if b and b.bedrooms else ""
-    baths        = str(int(float(b.baths)))    if b and b.baths    else ""
+    bedrooms     = uad.format_count(b.bedrooms) if b else ""
+    # FullBathroomCount is whole baths only (2.5 -> 2).
+    baths        = uad.format_count(b.baths).split(".")[0] if b else ""
     heated_area  = b.heated_area               if b else ""
     gross_area   = b.gross_area                if b else ""
 
     # Land
     land = rec.land_records[0] if rec.land_records else None
-    site_sqft  = rec.total_area or ""
+    # total_area is acres for most counties — normalize to square feet.
+    county_code = (getattr(county, "code", None)
+                   or getattr(county, "county_code", None) or "")
+    site_sqft  = uad.site_area_sqft(rec.total_area, county_code)
     zoning     = land.zoning if land else ""
 
     # Values
@@ -203,9 +208,9 @@ def generate_mismo_xml(rec: PropertyRecord) -> str:
     return dom.toprettyxml(indent="  ", encoding=None)
 
 
-def save_mismo_xml(rec: PropertyRecord, output_path: str) -> str:
+def save_mismo_xml(rec: PropertyRecord, output_path: str, county=None) -> str:
     """Save MISMO XML to a file and return the path."""
-    xml_str = generate_mismo_xml(rec)
+    xml_str = generate_mismo_xml(rec, county=county)
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(xml_str)
     return output_path

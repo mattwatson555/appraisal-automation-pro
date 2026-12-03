@@ -342,3 +342,93 @@ def offered_in_last_12_months(price_history: list) -> tuple[str, str, str]:
     if saw_any_event:
         return "No", "", ""
     return "", "", ""
+
+
+# ── Site area / dates / bath counts (county-data normalizers) ─────────────── #
+
+# Counties whose parser puts a bare *square-foot* number in
+# PropertyRecord.total_area. Every other county publishes acreage there
+# (either bare, e.g. "0.23", or suffixed, e.g. "0.23 AC").
+SQFT_TOTAL_AREA_COUNTIES = {"duval", "lee", "miamidade"}
+
+SQFT_PER_ACRE = 43560
+
+
+def site_area_sqft(total_area, county_code: str = "") -> str:
+    """
+    Normalize PropertyRecord.total_area to whole square feet.
+
+    Units are taken from an explicit suffix when present ("AC", "acres",
+    "SF", "sq ft"). A bare number is square feet for the counties in
+    SQFT_TOTAL_AREA_COUNTIES (and when no county is given, matching the
+    legacy Duval-only behavior), otherwise acres.
+    Returns "" when nothing usable is found.
+    """
+    s = str(total_area or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"\d[\d,]*(?:\.\d+)?|\.\d+", s)
+    if not m:
+        return ""
+    try:
+        num = float(m.group(0).replace(",", ""))
+    except ValueError:
+        return ""
+    if num <= 0:
+        return ""
+    low = s.lower()
+    if re.search(r"\bac(?:re)?s?\b", low):
+        is_acres = True
+    elif re.search(r"\bs\.?\s*f\b|\bsq\.?\s*(?:ft|feet)\b|\bsqft\b|square\s*f", low):
+        is_acres = False
+    elif not county_code or county_code in SQFT_TOTAL_AREA_COUNTIES:
+        is_acres = False
+    else:
+        is_acres = True
+    sqft = int(round(num * SQFT_PER_ACRE if is_acres else num))
+    return str(sqft) if sqft > 0 else ""
+
+
+_DATE_FORMATS = (
+    "%m/%d/%Y", "%m/%d/%y", "%Y-%m-%d", "%m-%d-%Y", "%m-%d-%y",
+    "%Y/%m/%d", "%Y%m%d", "%b %d, %Y", "%B %d, %Y", "%d-%b-%Y", "%d-%b-%y",
+    "%m/%Y", "%m-%Y",
+)
+
+
+def parse_sale_date(s):
+    """
+    Parse the many sale-date formats the county parsers emit
+    ("03/15/2021", "3/15/21", "2021-03-15T00:00:00", "03/2021", ...).
+    Returns a datetime, or None when the string can't be parsed.
+    """
+    from datetime import datetime
+    s = str(s or "").strip()
+    if not s:
+        return None
+    candidates = [s]
+    if "T" in s[:11] or " " in s:
+        candidates.append(s[:10])
+        candidates.append(s.split(" ")[0])
+    for cand in candidates:
+        for fmt in _DATE_FORMATS:
+            try:
+                return datetime.strptime(cand, fmt)
+            except ValueError:
+                continue
+    return None
+
+
+def format_count(v) -> str:
+    """
+    "3.0" -> "3", "2.5" -> "2.5", "2" -> "2". Unlike str.split(".")[0], this
+    keeps half baths instead of truncating 2.5 down to 2.
+    """
+    s = str(v or "").strip()
+    if not s:
+        return ""
+    try:
+        f = float(s)
+    except ValueError:
+        return s
+    return str(int(f)) if f.is_integer() else f"{f:g}"

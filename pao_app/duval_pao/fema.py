@@ -15,7 +15,7 @@ map panel numbers. Cost: two HTTPS GETs, ~1 second total.
 from __future__ import annotations
 import json, ssl, urllib.parse, urllib.request
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 NFHL_BASE = "https://hazards.fema.gov/arcgis/rest/services/public/NFHL/MapServer"
@@ -194,6 +194,10 @@ def fetch_flood_data(lat: float | None = None,
         url = FLOOD_ZONE_URL + "?" + urllib.parse.urlencode(params)
         _log(f"zone query GET {url}")
         data = _get_json(url)
+        # ArcGIS reports failures as HTTP 200 + {"error": {...}}. Without this
+        # check an outage looked like "no features" and became Zone X.
+        if "error" in data:
+            raise RuntimeError(f"NFHL error: {data.get('error')}")
         feats = data.get("features", [])
         _log(f"zone query returned {len(feats)} features")
         if feats:
@@ -203,11 +207,12 @@ def fetch_flood_data(lat: float | None = None,
             f.flood_hazard_area = "Yes" if sfha in ("T", "TRUE", "YES", "Y") else "No"
             _log(f"zone: {f.flood_zone}, SFHA: {f.flood_hazard_area}")
         else:
-            # No feature returned = point falls outside any mapped SFHA.
-            # Per FEMA convention this is Zone X (minimal risk).
-            f.flood_zone = "X"
-            f.flood_hazard_area = "No"
-            _log("no features at point; treating as Zone X")
+            # NFHL maps Zone X areas as polygons too, so a point with no
+            # polygon at all is unmapped / outside the digital FIRM coverage —
+            # not proof of Zone X. Report it instead of guessing "not in SFHA".
+            f.error = "No FEMA flood zone mapped at this location; verify on the FIRM"
+            _log("no features at point; leaving zone blank")
+            return f
     except Exception as e:
         f.error = f"FEMA zone query failed: {e}"
         _log(f"ERROR: {f.error}")
@@ -227,6 +232,8 @@ def fetch_flood_data(lat: float | None = None,
         url = FIRM_PANEL_URL + "?" + urllib.parse.urlencode(params)
         _log(f"FIRM query GET {url}")
         data = _get_json(url)
+        if "error" in data:
+            raise RuntimeError(f"NFHL error: {data.get('error')}")
         feats = data.get("features", [])
         _log(f"FIRM query returned {len(feats)} features")
         if feats:
@@ -238,8 +245,9 @@ def fetch_flood_data(lat: float | None = None,
             eff = attrs.get("EFF_DATE")
             if eff:
                 try:
-                    # Esri returns epoch milliseconds
-                    dt = datetime.fromtimestamp(int(eff) / 1000)
+                    # Esri returns epoch milliseconds at UTC midnight. Reading
+                    # it in local time shifted US dates back one day.
+                    dt = datetime.fromtimestamp(int(eff) / 1000, tz=timezone.utc)
                     f.fema_map_date = dt.strftime("%m/%d/%Y")
                     _log(f"FIRM eff date: {f.fema_map_date}")
                 except Exception:
