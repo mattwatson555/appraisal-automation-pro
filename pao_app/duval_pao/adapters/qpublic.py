@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import urllib.parse
 import time as _time
 
 from ..models.property import PropertyRecord
@@ -54,7 +55,7 @@ class QPublicAdapter(BasePAOAdapter):
         # KeyValue is the parcel ID exactly as displayed (with dashes).
         return (f"{QPUBLIC_BASE}?AppID={self.app_id}&LayerID={self.layer_id}"
                 f"&PageTypeID=4&PageID={self.datasheet_page_id}"
-                f"&KeyValue={parcel_id}")
+                f"&KeyValue={urllib.parse.quote(parcel_id, safe='-')}")
 
     # ── Parcel lookup (Playwright; qPublic is disclaimer/session gated) ── #
 

@@ -82,6 +82,9 @@ def _parse_csz(csz: str) -> tuple[str, str, str]:
 def _make_rtf(text: str) -> bytes:
     """Wrap plain text in minimal valid RTF format."""
     safe = text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+    # RTF ignores raw newlines, so multi-line legals would run together
+    # ("LOT 5BLOCK 3"). Emit an explicit paragraph break instead.
+    safe = safe.replace("\r\n", "\n").replace("\n", "\\par ")
     rtf = "{\\rtf1\\ansi\\deff0 {\\fonttbl{\\f0 Arial;}}{\\f0\\fs20 " + safe + "}}"
     return rtf.encode("ascii", errors="replace")
 
@@ -126,6 +129,9 @@ def generate_report_xml(rec: PropertyRecord, zillow=None, flood=None, county=Non
     # CountyConfig or a live adapter — both expose .state and .county_name.
     _default_state  = getattr(county, "state", None) or "FL"
     _default_county = getattr(county, "county_name", None) or "Duval"
+    # CountyConfig exposes .code, a live adapter exposes .county_code.
+    _county_code = (getattr(county, "code", None)
+                    or getattr(county, "county_code", None) or "")
 
     v = rec.values
     b = rec.buildings[0] if rec.buildings else None
@@ -280,7 +286,9 @@ def generate_report_xml(rec: PropertyRecord, zillow=None, flood=None, county=Non
     _tf(fields, "SpecificZoningClassification", l.zoning if l else "")
 
     # Site area — county total_area wins; Zillow lot_size fallback (numeric only)
-    site_area = rec.total_area
+    # Counties disagree on units here (Duval/Lee/Miami-Dade publish square
+    # feet, most others publish acres), so normalize to square feet first.
+    site_area = uad.site_area_sqft(rec.total_area, _county_code)
     if _is_blank(site_area) and z_ok and zillow.lot_size:
         # zillow.lot_size is e.g. "5641 sqft" — extract number when unit is sqft
         m = re.match(r"([\d,]+)\s*(sqft|sq ft|square feet)?", zillow.lot_size, re.I)
@@ -337,7 +345,7 @@ def generate_report_xml(rec: PropertyRecord, zillow=None, flood=None, county=Non
 
         # Stories — county first, Zillow second, no default fallback
         stories = _county_or_zillow(
-            (b.stories.split(".")[0] if b.stories else ""),
+            uad.format_count(b.stories),
             (zillow.stories if z_ok else ""))
         _tf(fields, "StoriesCount", stories)
 
@@ -351,10 +359,11 @@ def generate_report_xml(rec: PropertyRecord, zillow=None, flood=None, county=Non
         # Room counts — county first. Only RoomCountBedrooms/Bathrooms exist
         # on this form version; AboveGrade* and Total* are UAD 3.6 fields.
         beds = _county_or_zillow(
-            (b.bedrooms.split(".")[0] if b.bedrooms else ""),
+            uad.format_count(b.bedrooms),
             (zillow.bedrooms if z_ok else ""))
+        # Keep half baths ("2.5"); split(".")[0] used to truncate them to "2".
         baths = _county_or_zillow(
-            (b.baths.split(".")[0] if b.baths else ""),
+            uad.format_count(b.baths),
             (zillow.bathrooms if z_ok else ""))
         _tf(fields, "RoomCountBedrooms",  beds)   # CONFIRMED ✓
         _tf(fields, "RoomCountBathrooms", baths)  # CONFIRMED ✓
@@ -533,7 +542,7 @@ def generate_report_xml(rec: PropertyRecord, zillow=None, flood=None, county=Non
         _tf(fields, "RoomCountBathrooms", zillow.bathrooms)
         _tf(fields, "StoriesCount",      zillow.stories)
         _tf(fields, "DesignDescription",
-            zillow.architectural_style or zillow.home_type.replace("_", " ").title())
+            zillow.architectural_style or (zillow.home_type or "").replace("_", " ").title())
 
     # ── HOA — the 1004 doesn't have HOA fields (those are PUD-only). ─── #
     # HOA amount and frequency will be added to the DataSources audit note
@@ -572,8 +581,14 @@ def generate_report_xml(rec: PropertyRecord, zillow=None, flood=None, county=Non
             " | ".join(listing_note_parts))
 
     # ── Prior Sale/Transfer — county first, Zillow fallback ──────────── #
-    prior_date  = rec.sales_history[0].sale_date  if rec.sales_history else ""
-    prior_price = rec.sales_history[0].sale_price if rec.sales_history else ""
+    # Use the most recent sale by date — county sites don't all list
+    # newest-first. Fall back to the first row when no date parses.
+    dated_sales = [(uad.parse_sale_date(s.sale_date), s) for s in rec.sales_history]
+    dated_sales = [(d, s) for d, s in dated_sales if d is not None]
+    latest_sale = (max(dated_sales, key=lambda t: t[0])[1] if dated_sales
+                   else (rec.sales_history[0] if rec.sales_history else None))
+    prior_date  = latest_sale.sale_date  if latest_sale else ""
+    prior_price = latest_sale.sale_price if latest_sale else ""
     if _is_blank(prior_date) and z_ok and zillow.last_sold_date:
         prior_date = zillow.last_sold_date
     if _is_blank(prior_price) and z_ok and zillow.last_sold_price:
@@ -583,20 +598,14 @@ def generate_report_xml(rec: PropertyRecord, zillow=None, flood=None, county=Non
 
     # Prior transfers within 3 years (subject) — the form asks this explicitly.
     # We can answer objectively from PAO's sales_history dates.
-    if rec.sales_history:
+    # Only answer when at least one sale date actually parsed — otherwise an
+    # unrecognized date format would silently tick "No".
+    if dated_sales:
         now = datetime.now()
-        within_3y = False
-        for s in rec.sales_history:
-            try:
-                d = datetime.strptime(s.sale_date, "%m/%d/%Y")
-                if (now - d).days <= 3 * 365:
-                    within_3y = True
-                    break
-            except Exception:
-                continue
+        within_3y = any((now - d).days <= 3 * 365 for d, _s in dated_sales)
         _cb(fields, "TransfersWithin3YearsYesCheckBox",  within_3y)   # CONFIRMED ✓
         _cb(fields, "TransfersWithin3YearsNoCheckBox",  not within_3y) # CONFIRMED ✓
-    # else: no sales data — leave both unchecked for appraiser to verify
+    # else: no parseable sales data — leave both unchecked for appraiser to verify
 
     # ── Income Approach — CONFIRMED ──────────────────────────────────── #
     if z_ok and zillow.rent_zestimate:

@@ -1,7 +1,7 @@
 """
 Appraisal Automation Professional — AAP
 """
-import csv, json, os, sys, threading, time, subprocess, tempfile
+import csv, json, os, re, sys, threading, time, subprocess, tempfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from datetime import datetime
@@ -19,6 +19,7 @@ from duval_pao.mismo_export import save_mismo_xml
 from duval_pao.rpti_export import save_rpti
 from duval_pao.zillow import fetch_zillow
 from duval_pao.fema import fetch_flood_data, geocode_address
+from duval_pao.uad_mapping import format_count, site_area_sqft
 
 # ── Apple light theme ────────────────────────────────────────────────────── #
 ctk.set_appearance_mode("light")
@@ -50,6 +51,21 @@ STREET_TYPES = ["","Alley","Avenue","Boulevard","Circle","Court","Cove","Creek",
     "Road","Run","Street","Terrace","Trail","Way"]
 CITIES = ["","Jacksonville","Jacksonville Beach","Atlantic Beach",
           "Neptune Beach","Baldwin","Ponte Vedra"]
+
+
+def _is_empty_record(rec) -> bool:
+    """A parser that hit a 'no results' page returns an all-blank record."""
+    v = rec.values
+    return not any([
+        (rec.owner_name or "").strip(), (rec.site_address or "").strip(),
+        (rec.mailing_address or "").strip(), rec.buildings, rec.sales_history,
+        (v.just_value_certified or "").strip() if v else "",
+    ])
+
+
+def _safe_filename_part(s: str) -> str:
+    """Parcel IDs can contain / : spaces etc. — illegal in Windows filenames."""
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", s or "").strip("_") or "parcel"
 
 
 def flat(rec):
@@ -424,7 +440,7 @@ class App(ctk.CTk):
         scard("TAXABLE",      v.taxable_value_certified or "—")
         scard("YEAR BUILT",   b.year_built if b else "—")
         if b and b.bedrooms and b.baths:
-            scard("BEDS / BATHS", b.bedrooms.split(".")[0] + " / " + b.baths.split(".")[0])
+            scard("BEDS / BATHS", b.bedrooms.split(".")[0] + " / " + format_count(b.baths))
         else:
             scard("BEDS / BATHS", "—")
         scard("HEATED SQFT",  (b.heated_area + " sqft") if b and b.heated_area else "—")
@@ -439,7 +455,8 @@ class App(ctk.CTk):
 
         lines = [
             "RE#: {}    Tax District: {}    Parcel Area: {} sqft".format(
-                rec.re_number, rec.tax_district, rec.total_area),
+                rec.re_number, rec.tax_district,
+                site_area_sqft(rec.total_area, self._active_county.code) or "—"),
             "Owner:    {}".format(rec.owner_name),
             "Mailing:  {}, {}".format(rec.mailing_address, rec.mailing_city_state_zip),
             "Site:     {}, {}".format(rec.site_address, rec.site_city_state_zip),
@@ -463,7 +480,7 @@ class App(ctk.CTk):
                     b.building_type, b.year_built, b.building_value),
                 "  Beds: {}    Baths: {}    Stories: {}".format(
                     b.bedrooms.split(".")[0] if b.bedrooms else "—",
-                    b.baths.split(".")[0] if b.baths else "—",
+                    format_count(b.baths) if b.baths else "—",
                     b.stories),
                 "  Gross: {} sqft    Heated: {} sqft    Effective: {} sqft".format(
                     b.gross_area, b.heated_area, b.effective_area),
@@ -543,6 +560,11 @@ class App(ctk.CTk):
         try:
             self.after(0, self._set_status, f"Fetching {re_num}…")
             rec = self._adapter().get_by_parcel(re_num)
+            if _is_empty_record(rec):
+                self.after(0, self._stop_prog,
+                           f"No property found for {re_num} in "
+                           f"{self._active_county.display_name}.", True)
+                return
             elapsed = time.time() - self._start_t
             self.after(0, self._add, [rec])
             self.after(0, self._stop_prog, f"Found in {elapsed:.1f}s", False, True)
@@ -750,7 +772,7 @@ class App(ctk.CTk):
         prog_bar.set(0.85)
         prog.update()
 
-        safe_re = rec.re_number.replace("-","_")
+        safe_re = _safe_filename_part(rec.re_number.replace("-","_"))
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         rpti_fname = f"PAO_{safe_re}_{ts}.rpti"
         rpti_path  = os.path.join(tempfile.gettempdir(), rpti_fname)
@@ -764,7 +786,7 @@ class App(ctk.CTk):
             prog.destroy()
             messagebox.showerror("Export Error", f"Could not generate RPTI:\n{e}"); return
         try:
-            save_mismo_xml(rec, xml_path)
+            save_mismo_xml(rec, xml_path, county=self._active_county)
         except Exception:
             pass
 
@@ -772,7 +794,6 @@ class App(ctk.CTk):
         prog_lbl.configure(text="✅  Report ready!")
         prog.update()
         self.after(600, prog.destroy)
-        prog.after(600, prog.destroy)
 
         # ── Step 4: Open or save ─────────────────────────────────────────── #
         aip_paths = [

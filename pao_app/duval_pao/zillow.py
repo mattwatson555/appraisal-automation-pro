@@ -9,7 +9,7 @@ Strategy:
 This mimics exactly what a browser does — get cookies first, then use them.
 """
 from __future__ import annotations
-import json, re, gzip, ssl, time
+import json, re, gzip, ssl, time, zlib
 import urllib.request, urllib.parse, urllib.error
 from http.cookiejar import CookieJar
 from dataclasses import dataclass, field
@@ -132,7 +132,9 @@ class ZillowSession:
             "User-Agent": self.UA,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
-            "Accept-Encoding": "gzip, deflate, br",
+            # No "br": urllib can't decode Brotli, and a Brotli body fell
+            # through to raw.decode() as garbage (no __NEXT_DATA__ found).
+            "Accept-Encoding": "gzip, deflate",
             "Connection": "keep-alive",
             "Upgrade-Insecure-Requests": "1",
             "Sec-Fetch-Dest": "document",
@@ -155,6 +157,7 @@ class ZillowSession:
         try:
             with self.opener.open(req, timeout=15) as r:
                 raw = r.read()
+                encoding = (r.headers.get("Content-Encoding") or "").lower()
         except urllib.error.HTTPError as e:
             # Re-raise with the URL so the debug log surfaces which endpoint
             # was blocked — 403 on /homedetails/ vs 403 on /suggest/v2 means
@@ -162,9 +165,16 @@ class ZillowSession:
             e.msg = f"{e.msg} [url={url}]"
             raise
         try:
-            return gzip.decompress(raw).decode("utf-8", errors="replace")
+            if "gzip" in encoding or raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            elif "deflate" in encoding:
+                try:
+                    raw = zlib.decompress(raw)
+                except zlib.error:
+                    raw = zlib.decompress(raw, -zlib.MAX_WBITS)
         except Exception:
-            return raw.decode("utf-8", errors="replace")
+            pass
+        return raw.decode("utf-8", errors="replace")
 
     def warm(self):
         """Visit Zillow homepage to establish session cookies."""
@@ -294,6 +304,15 @@ def _parse_next_data(raw: dict, url: str) -> ZillowData:
             return z
 
         z.zpid        = str(prop.get("zpid", ""))
+        addr = prop.get("address") or {}
+        if isinstance(addr, dict):
+            z.address = ", ".join(x for x in (
+                str(addr.get("streetAddress") or "").strip(),
+                str(addr.get("city") or "").strip(),
+                (str(addr.get("state") or "") + " " + str(addr.get("zipcode") or "")).strip(),
+            ) if x)
+        elif not z.address:
+            z.address = str(prop.get("streetAddress") or "")
         z.bedrooms    = _str(prop.get("bedrooms"))   if prop.get("bedrooms")   else ""
         z.bathrooms   = _str(prop.get("bathrooms"))  if prop.get("bathrooms")  else ""
         z.living_area = _str(prop.get("livingArea")) if prop.get("livingArea") else ""
@@ -421,7 +440,10 @@ def _parse_next_data(raw: dict, url: str) -> ZillowData:
             if t:
                 try:
                     from datetime import datetime as _dt
-                    entry["year"] = str(_dt.fromtimestamp(int(t) / 1000).year)
+                    from datetime import timezone as _tz
+                    # Epoch ms at UTC midnight Jan 1 — local time would
+                    # report the previous year.
+                    entry["year"] = str(_dt.fromtimestamp(int(t) / 1000, tz=_tz.utc).year)
                 except Exception:
                     entry["year"] = ""
             else:
@@ -489,6 +511,41 @@ def fetch_zillow(address: str, headless: bool = True) -> ZillowData:
         z.error = str(e)
 
     return z
+
+# ── Result validation ──────────────────────────────────────────────────── #
+
+def _has_data(z) -> bool:
+    """True when a ZillowData carries real property facts, not just a ZPID.
+    A bot-challenge page still yields a ZPID via the regex fallback."""
+    return bool(z) and not z.error and bool(
+        z.zestimate or z.bedrooms or z.living_area or z.year_built)
+
+
+def _house_number(address: str) -> str:
+    m = re.match(r"\s*(\d+)", address or "")
+    return m.group(1) if m else ""
+
+
+def _same_house(requested: str, z) -> bool:
+    """
+    Guard against Zillow resolving to a different property (the search page
+    fallback takes the first zpid on the page, which can be a nearby
+    listing). Only rejects when both house numbers are known and differ.
+    """
+    want = _house_number(requested)
+    got = _house_number(getattr(z, "address", ""))
+    return not (want and got and want != got)
+
+
+def _accept(address: str, z, log) -> bool:
+    if not _has_data(z):
+        return False
+    if not _same_house(address, z):
+        log(f"REJECTED zpid={z.zpid}: Zillow address {z.address!r} "
+            f"doesn't match {address!r}")
+        return False
+    return True
+
 
 # ── Playwright fallback (used only if HTTP method fails) ──────────────── #
 
@@ -670,12 +727,14 @@ def fetch_zillow(address: str, headless: bool = True) -> ZillowData:
         log(f"cache HIT: zpid={cached_zpid}")
         try:
             z = _fetch_details_by_zpid(cached_zpid, address)
-            if z and not z.error and (z.zestimate or z.bedrooms):
+            if _accept(address, z, log):
                 if not z.zpid:      z.zpid = cached_zpid
                 if not z.zillow_url: z.zillow_url = cached_url
                 log(f"cache PATH success: zpid={z.zpid}, zestimate={z.zestimate}, bd={z.bedrooms}")
                 return z
             log(f"cached ZPID didn't yield data (error={z.error if z else 'None'}); falling through to search")
+            if z and _has_data(z) and not _same_house(address, z):
+                zpid_cache.forget(address)   # cached ZPID points at another house
         except Exception as e:
             log(f"cache PATH exception: {e}")
         # Don't auto-invalidate yet — the search step might succeed and confirm
@@ -686,7 +745,7 @@ def fetch_zillow(address: str, headless: bool = True) -> ZillowData:
     # ── Step 1: HTTP method (suggest API + search page) ───────────────── #
     try:
         z = _original_fetch_zillow(address, headless=headless)
-        if z and not z.error and (z.zestimate or z.bedrooms or z.zpid):
+        if _accept(address, z, log):
             log(f"HTTP success: zpid={z.zpid}, zestimate={z.zestimate}, bd={z.bedrooms}")
             if z.zpid:
                 zpid_cache.remember(address, z.zpid, z.zillow_url)
@@ -700,7 +759,7 @@ def fetch_zillow(address: str, headless: bool = True) -> ZillowData:
     log("Falling back to Playwright...")
     try:
         z = _playwright_fallback(address)
-        if z and not z.error and (z.zestimate or z.bedrooms or z.zpid):
+        if _accept(address, z, log):
             log(f"Playwright success: zpid={z.zpid}, zestimate={z.zestimate}")
             if z.zpid:
                 zpid_cache.remember(address, z.zpid, z.zillow_url)
@@ -720,13 +779,18 @@ def fetch_zillow(address: str, headless: bool = True) -> ZillowData:
     try:
         time.sleep(30)
         z = _original_fetch_zillow(address, headless=headless)
-        if z and not z.error and (z.zestimate or z.bedrooms or z.zpid):
+        if _accept(address, z, log):
             log(f"HTTP retry success: zpid={z.zpid}, zestimate={z.zestimate}")
             if z.zpid:
                 zpid_cache.remember(address, z.zpid, z.zillow_url)
                 log(f"cache UPDATED for this address → {z.zpid}")
             return z
         log(f"HTTP retry failed: {z.error if z else 'None'}")
+        if z and not z.error:
+            # Never hand back unverified / empty data as a success.
+            z = ZillowData(error="Zillow returned no usable data for this address"
+                           if _same_house(address, z) else
+                           f"Zillow matched a different property ({z.address})")
         return z
     except Exception as e:
         log(f"HTTP retry exception: {e}")

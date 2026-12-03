@@ -303,6 +303,22 @@ def parse_pasco_record(html: str, parcel_id: str = "", source_url: str = "") -> 
                     front="", depth="", category=r[3],
                     land_units=r[5], land_type=r[6], land_value=_money(r[9])))
 
+    # Site area: gross_sf is the *building* gross area, not the lot, so it
+    # must not go in total_area. Use the land line's units when they are
+    # acreage or square feet (lot / front-foot units aren't an area).
+    site_area = ""
+    for ln in land:
+        lt_up = (ln.land_type or "").strip().upper()
+        units = re.sub(r"[^\d.]", "", ln.land_units or "")
+        if not units:
+            continue
+        if lt_up in ("AC", "ACRE", "ACRES", "A"):
+            site_area = f"{units} AC"
+        elif lt_up in ("SF", "SQ FT", "SQFT", "S"):
+            site_area = f"{units} SF"
+        if site_area:
+            break
+
     return PropertyRecord(
         re_number=parcel or _clean(parcel_id),
         owner_name=owner,
@@ -316,7 +332,7 @@ def parse_pasco_record(html: str, parcel_id: str = "", source_url: str = "") -> 
         num_buildings=str(len(buildings)),
         subdivision_code="",
         subdivision_name="",
-        total_area=gross_sf,
+        total_area=site_area,
         legal_description=[legal] if legal else [],
         official_record_book_page=sales[0].book_page if sales else "",
         tile_number=_clean(parcel_id),
